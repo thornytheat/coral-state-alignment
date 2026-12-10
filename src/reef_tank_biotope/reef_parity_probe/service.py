@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import random
 import resource
+import sys
 import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
@@ -312,7 +313,8 @@ class ReefParityProbe:
             _current_b, peak_b = tracemalloc.get_traced_memory()
             if not was_tracing:
                 tracemalloc.stop()
-            max_rss_bytes = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024)
+            max_rss_native = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            max_rss_bytes = max_rss_native if sys.platform == "darwin" else max_rss_native * 1024
             pipeline.close()
 
         peak_bytes = int(peak_b)
