@@ -24,10 +24,40 @@ class ColonyCandidate:
     is_quarantined: bool = False
     is_padding: bool = False
     specimen_weight: float = 1.0
+    # Monotonic report/sequence version for multi-day re-reports of the same
+    # individual. 0 means "not supplied"; acclimation_day remains the primary
+    # causal version coordinate.
+    report_version: int = 0
 
     def canonical_sort_key(self) -> tuple[str, str, int, str]:
         """Deterministic key independent of upstream sensor arrival order."""
         return (self.guild_id, self.gallery_zone, self.acclimation_day, self.colony_id)
+
+    def report_version_key(self) -> tuple[int, int, str]:
+        """Order-independent precedence key for same-colony re-reports.
+
+        Later acclimation days carry the newer husbandry state; an explicit
+        monotonic report sequence breaks same-day ties; the canonical payload
+        fingerprint is a final deterministic tie-break so shuffling arrival
+        order never changes which record wins.
+        """
+        return (int(self.acclimation_day), int(self.report_version), self.canonical_fingerprint())
+
+    def canonical_fingerprint(self) -> str:
+        """Stable content fingerprint used as the final duplicate tie-break."""
+        import hashlib
+        import json
+
+        payload = [
+            self.colony_id, self.guild_id, self.gallery_zone, self.acclimation_day,
+            repr(self.par_umol), repr(self.alkalinity_dkh), repr(self.salinity_psu),
+            repr(self.flow_cms), repr(self.thermal_stress), repr(self.allelopathy_score),
+            repr(self.biotope_affinity), repr(self.specimen_weight), int(self.report_version),
+            [repr(v) for v in self.rank_features],
+        ]
+        return hashlib.sha256(
+            json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        ).hexdigest()
 
 
 @dataclass(frozen=True)

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 from reef_tank_biotope.aquarium_wal_store import AquariumWalStore, OptimisticConflictError, RevisionSnapshot
@@ -14,10 +16,16 @@ from reef_tank_biotope.biotope_rank_step import (
     RankModelState,
     RevisionFenceError,
 )
-from reef_tank_biotope.bleach_drift_gate import BleachDriftGate, DriftGatePolicy, StaleRevisionError
+from reef_tank_biotope.bleach_drift_gate import (
+    AdaptivePointArbiter,
+    BleachDriftGate,
+    DriftGatePolicy,
+    PointIsolationReport,
+    StaleRevisionError,
+)
 from reef_tank_biotope.coral_guild_reduce import CoralGuildReducer, QuantizedGuildAccumulator
 from reef_tank_biotope.reef_parity_probe import ReefParityProbe, generate_synthetic_colonies
-from reef_tank_biotope.salinity_par_norm import GuildHabitatProfile, SalinityParNormalizer
+from reef_tank_biotope.salinity_par_norm import SalinityParNormalizer
 from reef_tank_biotope.tank_spec_ingest import (
     ColonyCandidate,
     GallerySliceRequest,
@@ -25,6 +33,17 @@ from reef_tank_biotope.tank_spec_ingest import (
     candidate_from_mapping,
     candidate_to_mapping,
 )
+
+
+@dataclass(frozen=True)
+class _BatchReduction:
+    """Numerical result of reducing one committed candidate batch."""
+
+    accs: dict[str, QuantizedGuildAccumulator]
+    microbatch_count: int
+    serialized: list[dict[str, Any]]
+    isolation: PointIsolationReport
+    winners: tuple[ColonyCandidate, ...]
 
 
 class ReefBiotopePipeline:
@@ -47,7 +66,13 @@ class ReefBiotopePipeline:
         self._gates: dict[str, BleachDriftGate] = {}
         self._states: dict[str, RankModelState] = {}
         self._guild_accs: dict[str, dict[str, QuantizedGuildAccumulator]] = {}
+        # Authoritative per-individual version cache: colony_id -> newest
+        # winning report across the active WAL commits.
+        self._colony_versions: dict[str, dict[str, ColonyCandidate]] = {}
         self._inflight_grad_accs: dict[str, RankGradientAccumulator] = {}
+        # Serializes stateful commit/rollback/retract critical sections so
+        # concurrent version switching converges on the same resolved state.
+        self._operation_lock = threading.RLock()
 
     @property
     def store(self) -> AquariumWalStore:
@@ -71,7 +96,49 @@ class ReefBiotopePipeline:
                 weights=snap.weights,
             )
         self._guild_accs.setdefault(tank_id, {})
+        self._colony_versions.setdefault(tank_id, {})
         return snap
+
+    @staticmethod
+    def _isolation_summary(report: PointIsolationReport) -> dict[str, Any]:
+        """JSON-safe audit summary of colony-level point isolation."""
+        return {
+            "adaptive_mode": report.adaptive_mode,
+            "cohort_size": report.cohort_size,
+            "isolated_colonies": list(report.isolated_colony_ids),
+            "isolated_by_channel": {ch: list(ids) for ch, ids in report.isolated_by_channel.items()},
+            "collective_guilds": list(report.collective_guilds),
+            "thresholds": [
+                {
+                    "channel": t.channel,
+                    "scope": t.scope,
+                    "cohort_size": t.cohort_size,
+                    "center": t.center,
+                    "mad": t.mad,
+                    "robust_scale": t.robust_scale,
+                    "z_soft_cutoff": t.z_soft_cutoff,
+                    "z_hard_cutoff": t.z_hard_cutoff,
+                    "absolute_cutoff": t.absolute_cutoff,
+                    "basis": t.basis,
+                }
+                for t in report.thresholds
+                if t.scope != "absolute" or t.channel in dict(report.isolated_by_channel)
+            ],
+            "decisions": {
+                cid: {
+                    "guild_id": d.guild_id,
+                    "channel": d.channel,
+                    "value": d.value,
+                    "robust_z": d.robust_z,
+                    "cutoff": d.cutoff,
+                    "status": d.status,
+                    "scope": d.scope,
+                    "reason": d.reason,
+                }
+                for cid, d in report.decisions.items()
+                if d.status != "accepted"
+            },
+        }
 
     def _reduce_candidates(
         self,
@@ -79,7 +146,13 @@ class ReefBiotopePipeline:
         cutoff_day: int,
         candidates: Sequence[ColonyCandidate],
         microbatch_size: int = 4,
-    ) -> tuple[dict[str, QuantizedGuildAccumulator], int, list[dict[str, Any]]]:
+    ) -> _BatchReduction:
+        """Ingest, adaptively isolate single-point anomalies, shard-reduce exactly.
+
+        The point arbiter runs once over the whole ingested batch cohort so a
+        lone spike hidden among a consistent majority is judged against the
+        full peer distribution rather than a microbatch fragment.
+        """
         ingested = self._ingestor.ingest_slice(
             GallerySliceRequest(
                 tank_id=tank_id,
@@ -88,28 +161,108 @@ class ReefBiotopePipeline:
                 expected_feature_dim=self._feature_dim,
             )
         )
-        sub_slices = self._ingestor.partition_microbatches(ingested, microbatch_size) if ingested.active_candidates else []
+        isolation = AdaptivePointArbiter(policy=self._drift_policy).screen(
+            ingested.active_candidates, tank_id=tank_id
+        )
+        isolated_ids = isolation.isolated_set()
+        screened = tuple(c for c in ingested.active_candidates if c.colony_id not in isolated_ids)
+        screened_slice = type(ingested)(
+            tank_id=ingested.tank_id,
+            cutoff_day=ingested.cutoff_day,
+            active_candidates=screened,
+            guild_counts=TankSpecIngestor.guild_counts_for(screened),
+            audit=ingested.audit,
+            canonical_digest=TankSpecIngestor.compute_canonical_digest(
+                ingested.tank_id, ingested.cutoff_day, screened
+            ),
+        )
+        sub_slices = (
+            self._ingestor.partition_microbatches(screened_slice, microbatch_size)
+            if screened else []
+        )
 
-        merged_profiles: dict[str, GuildHabitatProfile] = {}
-        merged_global: GuildHabitatProfile | None = None
-        for sub in sub_slices:
-            sub_g = self._normalizer.build_profile("__global__", sub.active_candidates)
-            merged_global = sub_g if merged_global is None else self._normalizer.merge_profiles(merged_global, sub_g)
-            grouped: dict[str, list[ColonyCandidate]] = {}
-            for row in sub.active_candidates:
-                grouped.setdefault(row.guild_id, []).append(row)
-            for gid, rows in grouped.items():
-                part = self._normalizer.build_profile(gid, rows)
-                merged_profiles[gid] = part if gid not in merged_profiles else self._normalizer.merge_profiles(merged_profiles[gid], part)
+        # Reference moments are the exact whole-cohort profiles; building them
+        # once is algebraically identical to merging every microbatch profile
+        # (the normalizer's merge reconciliation is exact) and avoids O(k)
+        # per-shard moment construction for fine-grained partitions.
+        grouped_screened: dict[str, list[ColonyCandidate]] = {}
+        for row in screened:
+            grouped_screened.setdefault(row.guild_id, []).append(row)
+        merged_global = self._normalizer.build_profile("__global__", screened)
+        merged_profiles = {
+            gid: self._normalizer.build_profile(gid, tuple(rows))
+            for gid, rows in sorted(grouped_screened.items())
+        }
 
-        shard_maps = [
-            self._reducer.reduce_to_accumulators(
-                self._normalizer.normalize_slice(sub, reference_profiles=merged_profiles, global_reference=merged_global).normalized_colonies
+        norm_reports = [
+            self._normalizer.normalize_slice(
+                sub, reference_profiles=merged_profiles, global_reference=merged_global
             )
             for sub in sub_slices
         ]
+        shard_maps = [
+            self._reducer.reduce_to_accumulators(report.normalized_colonies)
+            for report in norm_reports
+        ]
         accs = self._reducer.merge_accumulator_maps(*shard_maps)
-        return accs, len(sub_slices), [candidate_to_mapping(c) for c in ingested.active_candidates]
+
+        serialized = [candidate_to_mapping(c) for c in ingested.active_candidates]
+        return _BatchReduction(
+            accs=accs,
+            microbatch_count=len(sub_slices),
+            serialized=serialized,
+            isolation=isolation,
+            winners=ingested.active_candidates,
+        )
+
+    def _resolve_active_versions(self, tank_id: str) -> dict[str, ColonyCandidate]:
+        """Resolve the newest report per colony across active commits.
+
+        Primary version is the content coordinate ``(acclimation_day,
+        report_version)`` so shard/arrival permutations cannot change the
+        winner; equal-version corrections are resolved by ledger commit order
+        (the later committed re-report is the late arrival and wins).
+        """
+        latest: dict[str, ColonyCandidate] = {}
+        for _key, raw_rows in self._store.list_active_commit_payloads(tank_id):
+            for row in raw_rows:
+                cand = candidate_from_mapping(row)
+                incumbent = latest.get(cand.colony_id)
+                if incumbent is None or (cand.acclimation_day, cand.report_version) >= (
+                    incumbent.acclimation_day,
+                    incumbent.report_version,
+                ):
+                    latest[cand.colony_id] = cand
+        return latest
+
+    def _reduce_authoritative_set(
+        self,
+        tank_id: str,
+        versions: Mapping[str, ColonyCandidate],
+        microbatch_size: int = 16,
+    ) -> _BatchReduction:
+        """Run the partition-invariant kernel over the resolved authoritative set."""
+        return self._reduce_candidates(
+            tank_id=tank_id,
+            cutoff_day=10_000,
+            candidates=tuple(versions.values()),
+            microbatch_size=microbatch_size,
+        )
+
+    def _rebuild_authoritative(self, tank_id: str) -> ShardReductionDigest:
+        """Replay active commit payloads into the version-resolved colony state.
+
+        Same-individual re-reports are resolved by content version
+        (acclimation day + report sequence) and the whole resolved cohort is
+        reduced through the shard-invariant kernel, so replay order, shard
+        topology, and concurrent commit ordering cannot change the digest.
+        """
+        self._sync_tank_runtime(tank_id)
+        versions = self._resolve_active_versions(tank_id)
+        reduction = self._reduce_authoritative_set(tank_id, versions)
+        self._colony_versions[tank_id] = dict(versions)
+        self._guild_accs[tank_id] = reduction.accs
+        return self._reducer.finalize_digest(tank_id=tank_id, accumulators=reduction.accs)
 
     @staticmethod
     def _compute_payload_digest(tank_id: str, cutoff_day: int, rows: Sequence[Mapping[str, Any]]) -> str:
@@ -125,64 +278,106 @@ class ReefBiotopePipeline:
         raw_candidates: Sequence[Mapping[str, Any] | ColonyCandidate],
         microbatch_size: int = 4,
     ) -> dict[str, Any]:
-        """Commit one sharded microbatch cycle atomically with exact alignment and WAL fencing."""
-        snap = self._sync_tank_runtime(tank_id)
-        candidates = [c if isinstance(c, ColonyCandidate) else candidate_from_mapping(c) for c in raw_candidates]
-        batch_accs, mb_count, serialized = self._reduce_candidates(tank_id, cutoff_day, candidates, microbatch_size)
-        payload_digest = self._compute_payload_digest(tank_id, cutoff_day, serialized)
+        """Commit one sharded microbatch cycle atomically with exact alignment and WAL fencing.
 
-        merged_accs = self._reducer.merge_accumulator_maps(self._guild_accs[tank_id], batch_accs)
-        digest = self._reducer.finalize_digest(tank_id=tank_id, accumulators=merged_accs)
+        Same-individual re-reports replace the prior authoritative state by
+        content version; single-point anomalies are isolated before reduction.
+        """
+        with self._operation_lock:
+            snap = self._sync_tank_runtime(tank_id)
+            candidates = [c if isinstance(c, ColonyCandidate) else candidate_from_mapping(c) for c in raw_candidates]
+            # 1) Reduce the incoming shard for its WAL payload, shard guild ids,
+            #    and shard-scoped audit context.
+            batch = self._reduce_candidates(tank_id, cutoff_day, candidates, microbatch_size)
+            payload_digest = self._compute_payload_digest(tank_id, cutoff_day, batch.serialized)
 
-        gate, state = self._gates[tank_id], self._states[tank_id]
-        bundle = gate.evaluate_digest(digest, husbandry_revision=state.husbandry_revision, fence_epoch=state.fence_epoch)
-
-        grad_acc = self._stepper.start_accumulator(state)
-        self._inflight_grad_accs[tank_id] = grad_acc
-        for gid in sorted(digest.guild_summaries):
-            self._stepper.accumulate_guild_subset(state, grad_acc, {gid: digest.guild_summaries[gid]}, bundle)
-        next_state, step_receipt = self._stepper.apply_accumulated_step(state, grad_acc, next_revision=snap.revision_id + 1)
-
-        commit_record, new_snap = self._store.commit_revision(
-            tank_id=tank_id,
-            idempotency_key=idempotency_key,
-            expected_revision=expected_revision,
-            expected_fence_epoch=snap.fence_epoch,
-            payload_digest=payload_digest,
-            guild_ids=sorted(batch_accs.keys()),
-            shard_payload=serialized,
-            new_state=next_state,
-            guild_digest=digest.canonical_digest,
-            gated_bundle=bundle,
-        )
-        if not commit_record.deduplicated:
-            self._guild_accs[tank_id] = merged_accs
-            self._states[tank_id] = RankModelState(
-                tank_id=tank_id,
-                husbandry_revision=new_snap.revision_id,
-                fence_epoch=new_snap.fence_epoch,
-                step_index=new_snap.step_index,
-                weights=new_snap.weights,
-                last_grad_norm=step_receipt.clipped_grad_norm,
-                last_effective_lr=step_receipt.effective_lr,
+            # 2) Resolve the prospective authoritative individual state: the
+            #    current version cache plus this batch's canonical winners,
+            #    with content-version precedence so late older reports cannot
+            #    overwrite a newer state.
+            version_view: dict[str, ColonyCandidate] = dict(
+                self._colony_versions.setdefault(tank_id, {})
             )
-            gate.advance_fence(new_snap.revision_id, new_snap.fence_epoch)
+            replaced_colony_ids: list[str] = []
+            for cand in batch.winners:
+                cid = cand.colony_id
+                incumbent = version_view.get(cid)
+                incoming_semantic = (cand.acclimation_day, cand.report_version)
+                if incumbent is not None:
+                    incumbent_semantic = (incumbent.acclimation_day, incumbent.report_version)
+                    if incoming_semantic < incumbent_semantic:
+                        # An older-day/older-sequence late report cannot clobber
+                        # the newer authoritative state.
+                        continue
+                    replaced_colony_ids.append(cid)
+                # Equal semantic version: the incoming committed report is the
+                # later arrival and supersedes the prior correction.
+                version_view[cid] = cand
 
-        return {
-            "tank_id": tank_id,
-            "idempotency_key": commit_record.idempotency_key,
-            "deduplicated": commit_record.deduplicated,
-            "revision_id": new_snap.revision_id,
-            "fence_epoch": new_snap.fence_epoch,
-            "step_index": new_snap.step_index,
-            "microbatches_processed": mb_count,
-            "active_colonies": digest.total_active_colonies,
-            "guild_digest": new_snap.guild_digest,
-            "weights": list(new_snap.weights),
-            "quarantined_guilds": list(bundle.quarantined_guilds),
-            "attenuated_guilds": list(bundle.attenuated_guilds),
-            "effective_weights": dict(bundle.effective_weights),
-        }
+            # 3) Reduce the whole resolved cohort through the shard-invariant
+            #    kernel. This is the digest that gates ranking and is persisted:
+            #    sharded commits, one-shot batches, and concurrent version
+            #    switching therefore converge on identical results.
+            authoritative = self._reduce_authoritative_set(
+                tank_id, version_view, microbatch_size=max(1, microbatch_size)
+            )
+            digest = self._reducer.finalize_digest(tank_id=tank_id, accumulators=authoritative.accs)
+            isolation = authoritative.isolation
+
+            gate, state = self._gates[tank_id], self._states[tank_id]
+            bundle = gate.evaluate_digest(digest, husbandry_revision=state.husbandry_revision, fence_epoch=state.fence_epoch)
+
+            grad_acc = self._stepper.start_accumulator(state)
+            self._inflight_grad_accs[tank_id] = grad_acc
+            for gid in sorted(digest.guild_summaries):
+                self._stepper.accumulate_guild_subset(state, grad_acc, {gid: digest.guild_summaries[gid]}, bundle)
+            next_state, step_receipt = self._stepper.apply_accumulated_step(state, grad_acc, next_revision=snap.revision_id + 1)
+
+            commit_record, new_snap = self._store.commit_revision(
+                tank_id=tank_id,
+                idempotency_key=idempotency_key,
+                expected_revision=expected_revision,
+                expected_fence_epoch=snap.fence_epoch,
+                payload_digest=payload_digest,
+                guild_ids=sorted(batch.accs.keys()),
+                shard_payload=batch.serialized,
+                new_state=next_state,
+                guild_digest=digest.canonical_digest,
+                gated_bundle=bundle,
+                point_isolation=isolation,
+            )
+            if not commit_record.deduplicated:
+                self._colony_versions[tank_id] = version_view
+                self._guild_accs[tank_id] = authoritative.accs
+                self._states[tank_id] = RankModelState(
+                    tank_id=tank_id,
+                    husbandry_revision=new_snap.revision_id,
+                    fence_epoch=new_snap.fence_epoch,
+                    step_index=new_snap.step_index,
+                    weights=new_snap.weights,
+                    last_grad_norm=step_receipt.clipped_grad_norm,
+                    last_effective_lr=step_receipt.effective_lr,
+                )
+                gate.advance_fence(new_snap.revision_id, new_snap.fence_epoch)
+
+            return {
+                "tank_id": tank_id,
+                "idempotency_key": commit_record.idempotency_key,
+                "deduplicated": commit_record.deduplicated,
+                "revision_id": new_snap.revision_id,
+                "fence_epoch": new_snap.fence_epoch,
+                "step_index": new_snap.step_index,
+                "microbatches_processed": batch.microbatch_count,
+                "active_colonies": digest.total_active_colonies,
+                "guild_digest": new_snap.guild_digest,
+                "weights": list(new_snap.weights),
+                "quarantined_guilds": list(bundle.quarantined_guilds),
+                "attenuated_guilds": list(bundle.attenuated_guilds),
+                "effective_weights": dict(bundle.effective_weights),
+                "isolated_colonies": list(isolation.isolated_colony_ids),
+                "replaced_colony_ids": sorted(set(replaced_colony_ids)),
+                "point_isolation": self._isolation_summary(isolation),
+            }
 
     def list_revisions(self, tank_id: str) -> dict[str, Any]:
         snap = self._sync_tank_runtime(tank_id)
@@ -218,56 +413,73 @@ class ReefBiotopePipeline:
 
     def rollback(self, tank_id: str, target_revision: int, reason: str = "operator_rollback") -> dict[str, Any]:
         """Roll back to target_revision and fence all downstream accumulators across modules."""
-        self._sync_tank_runtime(tank_id)
-        receipt = self._store.rollback_to_revision(tank_id=tank_id, target_revision=target_revision, reason=reason)
-        self._gates[tank_id].reset_for_rollback(receipt.restored_revision, receipt.new_fence_epoch)
+        with self._operation_lock:
+            self._sync_tank_runtime(tank_id)
+            receipt = self._store.rollback_to_revision(tank_id=tank_id, target_revision=target_revision, reason=reason)
+            self._gates[tank_id].reset_for_rollback(receipt.restored_revision, receipt.new_fence_epoch)
 
-        ckpt = RankModelState(
-            tank_id=tank_id,
-            husbandry_revision=receipt.restored_snapshot.revision_id,
-            fence_epoch=receipt.previous_fence_epoch,
-            step_index=receipt.restored_snapshot.step_index,
-            weights=receipt.restored_snapshot.weights,
-        )
-        self._states[tank_id] = self._stepper.restore_state_with_new_fence(ckpt, receipt.new_fence_epoch)
-        self._inflight_grad_accs.pop(tank_id, None)
+            ckpt = RankModelState(
+                tank_id=tank_id,
+                husbandry_revision=receipt.restored_snapshot.revision_id,
+                fence_epoch=receipt.previous_fence_epoch,
+                step_index=receipt.restored_snapshot.step_index,
+                weights=receipt.restored_snapshot.weights,
+            )
+            self._states[tank_id] = self._stepper.restore_state_with_new_fence(ckpt, receipt.new_fence_epoch)
+            self._inflight_grad_accs.pop(tank_id, None)
 
-        rebuilt: dict[str, QuantizedGuildAccumulator] = {}
-        for _key, raw_rows in self._store.list_active_commit_payloads(tank_id):
-            part_accs, _, _ = self._reduce_candidates(tank_id, 10_000, [candidate_from_mapping(r) for r in raw_rows])
-            rebuilt = self._reducer.merge_accumulator_maps(rebuilt, part_accs)
-        self._guild_accs[tank_id] = rebuilt
+            # Rebuild the version-resolved authoritative accumulators from the
+            # commits that remain active after the ledger rollback.
+            self._rebuild_authoritative(tank_id)
 
-        return {
-            "tank_id": tank_id,
-            "from_revision": receipt.from_revision,
-            "restored_revision": receipt.restored_revision,
-            "previous_fence_epoch": receipt.previous_fence_epoch,
-            "new_fence_epoch": receipt.new_fence_epoch,
-            "invalidated_revisions": list(receipt.invalidated_revisions),
-            "invalidated_commits": list(receipt.invalidated_commits),
-            "restored_weights": list(receipt.restored_snapshot.weights),
-            "reason": receipt.reason,
-        }
+            return {
+                "tank_id": tank_id,
+                "from_revision": receipt.from_revision,
+                "restored_revision": receipt.restored_revision,
+                "previous_fence_epoch": receipt.previous_fence_epoch,
+                "new_fence_epoch": receipt.new_fence_epoch,
+                "invalidated_revisions": list(receipt.invalidated_revisions),
+                "invalidated_commits": list(receipt.invalidated_commits),
+                "restored_weights": list(receipt.restored_snapshot.weights),
+                "reason": receipt.reason,
+            }
 
     def retract_batch(self, tank_id: str, idempotency_key: str, reason: str = "late_guild_retraction") -> dict[str, Any]:
-        """Retract a committed shard using exact Fraction subtraction and update active digest."""
-        self._sync_tank_runtime(tank_id)
-        receipt = self._store.retract_commit(tank_id=tank_id, idempotency_key=idempotency_key, reason=reason)
-        retracted_accs, _, _ = self._reduce_candidates(tank_id, 10_000, [candidate_from_mapping(r) for r in receipt.retracted_payload])
-        delta = self._reducer.retract_accumulator_maps(tank_id, self._guild_accs[tank_id], retracted_accs)
-        self._guild_accs[tank_id] = dict(delta.post_retraction_digest.accumulators)
-        return {
-            "tank_id": tank_id,
-            "idempotency_key": idempotency_key,
-            "retracted_revision_id": receipt.retracted_revision_id,
-            "retracted_guilds": list(delta.retracted_guilds),
-            "removed_empty_guilds": list(delta.removed_empty_guilds),
-            "retracted_colony_count": delta.retracted_colony_count,
-            "remaining_colonies": delta.post_retraction_digest.total_active_colonies,
-            "post_retraction_digest": delta.post_retraction_digest.canonical_digest,
-            "reason": reason,
-        }
+        """Retract a committed shard and rebuild the version-resolved active digest.
+
+        Disjoint shards are removed by exact rational subtraction-equivalent
+        replay; when the retracted shard carried a same-individual re-report,
+        the previous content version is restored automatically by the
+        authoritative rebuild.
+        """
+        with self._operation_lock:
+            self._sync_tank_runtime(tank_id)
+            pre_digest = self._reducer.finalize_digest(tank_id, self._guild_accs[tank_id])
+            receipt = self._store.retract_commit(tank_id=tank_id, idempotency_key=idempotency_key, reason=reason)
+            retracted_reduction = self._reduce_candidates(
+                tank_id, 10_000, [candidate_from_mapping(row) for row in receipt.retracted_payload]
+            )
+
+            post_digest = self._rebuild_authoritative(tank_id)
+
+            retracted_guilds = tuple(sorted(retracted_reduction.accs.keys()))
+            pre_guilds = set(pre_digest.guild_summaries)
+            post_guilds = set(post_digest.guild_summaries)
+            removed_empty_guilds = tuple(sorted(pre_guilds - post_guilds))
+            retracted_colony_count = sum(
+                acc.active_count for acc in retracted_reduction.accs.values()
+            )
+            return {
+                "tank_id": tank_id,
+                "idempotency_key": idempotency_key,
+                "retracted_revision_id": receipt.retracted_revision_id,
+                "retracted_guilds": list(retracted_guilds),
+                "removed_empty_guilds": list(removed_empty_guilds),
+                "retracted_colony_count": retracted_colony_count,
+                "remaining_colonies": post_digest.total_active_colonies,
+                "post_retraction_digest": post_digest.canonical_digest,
+                "reason": reason,
+            }
 
     def run_fault_replay(self, candidates: Sequence[ColonyCandidate] | None = None, cutoff_day: int = 60) -> dict[str, Any]:
         """Execute multi-mode parity plus stale-version, rollback-fence, and retraction fault replays."""
@@ -276,7 +488,14 @@ class ReefBiotopePipeline:
             if candidates is not None
             else generate_synthetic_colonies(count=24, seed=9823, cutoff_day=cutoff_day, include_bleach_outlier=True)
         )
-        parity = ReefParityProbe().verify_parity("fault-replay-parity", cutoff_day, dataset)
+        parity_probe = ReefParityProbe()
+        parity = parity_probe.verify_parity("fault-replay-parity", cutoff_day, dataset)
+        concurrency = parity_probe.verify_concurrent_commit_parity(
+            tank_id="fault-replay-concurrency",
+            cutoff_day=cutoff_day,
+            shard_count=6,
+            items_per_shard=40,
+        )
         sim = ReefBiotopePipeline(db_path=":memory:", feature_dim=self._feature_dim)
         try:
             half = max(1, len(dataset) // 2)
@@ -319,6 +538,7 @@ class ReefBiotopePipeline:
                 "drift_gate_rejected_stale_epoch": gate_rejected_stale,
                 "rank_stepper_rejected_stale_accumulator": ranker_rejected_stale,
                 "exact_late_retraction_matches_clean_state": exact_retraction_match,
+                "concurrent_shard_version_parity_ok": bool(concurrency.passed),
             }
             return {
                 "parity": {
@@ -334,12 +554,24 @@ class ReefBiotopePipeline:
                             "digest_match": s.digest_matches_baseline,
                             "max_weight_diff": s.max_weight_diff_from_baseline,
                             "quarantined_guilds": list(s.quarantined_guilds),
+                            "isolated_colonies": list(s.isolated_colony_ids),
                         }
                         for s in parity.scenarios
                     ],
                 },
+                "concurrency_parity": {
+                    "passed": concurrency.passed,
+                    "all_digests_match": concurrency.all_digests_match,
+                    "shard_count": concurrency.shard_count,
+                    "items_per_shard": concurrency.items_per_shard,
+                    "concurrent_revision_count": concurrency.concurrent_revision_count,
+                    "concurrent_conflicts_retried": concurrency.concurrent_conflicts_retried,
+                    "serial_digest": concurrency.serial_digest,
+                    "full_batch_digest": concurrency.full_batch_digest,
+                    "concurrent_digest": concurrency.concurrent_digest,
+                },
                 "fault_checks": checks,
-                "all_checks_passed": bool(parity.passed and all(checks.values())),
+                "all_checks_passed": bool(parity.passed and concurrency.passed and all(checks.values())),
             }
         finally:
             sim.close()

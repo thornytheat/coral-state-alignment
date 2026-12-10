@@ -14,4 +14,12 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 PYTHONPATH=src python3 -m pytest -q
 ```
 
-请优先使用仓库自带的 CLI 子命令（如 `demo`/`run`、`bench`、`fuzz`/`fault-replay`）进行终端探测、压测与对抗验证；启动服务时直接沿用 README 里的本地命令，去掉 `docker compose exec -T app`。
+请优先使用仓库自带的 CLI 子命令（如 `demo`/`run`、`bench`、`load-check`、`fuzz`/`fault-replay`）进行终端探测、压测与对抗验证；启动服务时直接沿用 README 里的本地命令，去掉 `docker compose exec -T app`。
+
+千条展缸预算与单点异常/复报替换的一体化验收：
+
+```sh
+PYTHONPATH=src python3 -m reef_tank_biotope.cli load-check --items 1000 --max-seconds 3 --max-memory-mb 64
+```
+
+该命令退出码为 0 表示 1000 条记录在 3 秒、64 MiB 峰值内存内完成，且隐藏单点升温群落被隔离、同个体晚到复报正确替代旧状态。

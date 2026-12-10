@@ -38,6 +38,8 @@ Cross-module dependencies only target public facades (`__init__.py`, `contracts.
 
 ### 2.4 Outlier Gate & Extreme-Logit Normalization (`bleach_drift_gate`)
 - Guilds breaching hard thermal/allelopathy thresholds or cross-guild robust median-absolute-deviation limits are quarantined (`weight = 0.0`); moderate drift guilds are smoothly attenuated.
+- **Colony-level single-point adjudication (`AdaptivePointArbiter`)** screens individual records before guild reduction using tank-wide and within-guild median/MAD bands with a zero-MAD scale floor, small-cohort widening, and absolute catastrophic guards. The cutoff is adjudicated from the observed cohort instead of a fixed trade-off: a tight stable tank exposes a modest lone jump with a large robust z, while a broad healthy cohort widens the scale and avoids false isolation. A multi-colony co-stressed cluster is recognized as a collective guild event and deferred to the guild gate (so dedicated bleach guilds keep their existing quarantine accounting); a lone point is removed with zero contribution and an audited `point_quarantine` hold.
+- Same-individual multi-day re-reports resolve to the newest content version `(acclimation_day, report_version, canonical fingerprint)` during ingestion and again when the pipeline rebuilds the authoritative cohort from active WAL payloads; the shard-invariant global reduction makes serial sharded commits, one-shot batches, and concurrent CAS version switching produce identical canonical digests.
 - Active guild priority logits are normalized in the log domain after subtracting `max_logit`, eliminating exponent overflow and underflow division collapse.
 - Revision and epoch fencing rejects stale guild digests after rollback.
 

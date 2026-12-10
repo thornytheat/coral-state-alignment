@@ -134,6 +134,10 @@ def run_bench_command(items: int, batches: int) -> dict[str, Any]:
 
     sorted_lat = sorted(latencies_ms)
     p95_idx = min(len(sorted_lat) - 1, max(0, math.ceil(0.95 * len(sorted_lat)) - 1))
+    time_budget_s = 3.0
+    memory_budget_kb = 64 * 1024
+    within_time = elapsed_s <= time_budget_s
+    within_memory = peak_b / 1024.0 <= memory_budget_kb
     return {
         "mode": "bench",
         "items_processed": total_processed,
@@ -142,6 +146,11 @@ def run_bench_command(items: int, batches: int) -> dict[str, Any]:
         "throughput_items_per_sec": round(total_processed / elapsed_s, 2),
         "p95_ms": round(sorted_lat[p95_idx], 3) if sorted_lat else 0.0,
         "peak_memory_kb": round(peak_b / 1024.0, 2),
+        "time_budget_s": time_budget_s,
+        "memory_budget_kb": memory_budget_kb,
+        "within_time_budget": within_time,
+        "within_memory_budget": within_memory,
+        "budget_passed": bool(within_time and within_memory),
     }
 
 
@@ -153,6 +162,86 @@ def run_fault_replay_command() -> dict[str, Any]:
         return {"mode": "fault-replay", **report}
     finally:
         pipeline.close()
+
+
+def run_load_check_command(
+    items: int = 1000,
+    seed: int = 2026,
+    max_seconds: float = 3.0,
+    max_memory_mb: float = 64.0,
+) -> dict[str, Any]:
+    """Run the 1000-record exhibit budget probe plus isolation/re-report checks."""
+    if items <= 0 or max_seconds <= 0 or max_memory_mb <= 0:
+        raise ValueError("items, max_seconds and max_memory_mb must be positive")
+    probe = ReefParityProbe()
+    load = probe.probe_exhibit_load(
+        item_count=items,
+        seed=seed,
+        time_budget_s=max_seconds,
+        memory_budget_bytes=int(max_memory_mb * 1024 * 1024),
+    )
+
+    from reef_tank_biotope.tank_spec_ingest import ColonyCandidate
+
+    def _colony(cid: str, day: int, thermal: float) -> ColonyCandidate:
+        return ColonyCandidate(
+            colony_id=cid, guild_id="sps_acropora", gallery_zone="north_shelf",
+            acclimation_day=day, par_umol=340.0, alkalinity_dkh=8.4, salinity_psu=35.1,
+            flow_cms=24.0, thermal_stress=thermal, allelopathy_score=0.12,
+            biotope_affinity=0.9, rank_features=(0.8, 0.5, 0.6, 0.4),
+        )
+
+    narrative = ReefBiotopePipeline(db_path=":memory:")
+    second: dict[str, Any] = {}
+    resolved = None
+    try:
+        first = narrative.commit_batch(
+            "load-check-tank", "lc-r1", 0, 60,
+            [_colony("same-individual", 10, 0.2), _colony("peer-a", 12, 0.21), _colony("peer-b", 14, 0.19)],
+            microbatch_size=2,
+        )
+        second = narrative.commit_batch(
+            "load-check-tank", "lc-r2", int(first["revision_id"]), 60,
+            [_colony("same-individual", 45, 0.24)],
+            microbatch_size=2,
+        )
+        resolved = narrative._reducer.finalize_digest(
+            "load-check-tank", narrative._guild_accs["load-check-tank"]
+        )
+        rereport_replace_ok = (
+            resolved.total_active_colonies == 3
+            and second.get("replaced_colony_ids") == ["same-individual"]
+        )
+    finally:
+        narrative.close()
+
+    budget_passed = bool(load.passed)
+    narrative_passed = bool(load.isolated_colony_ids and rereport_replace_ok)
+    return {
+        "mode": "load-check",
+        "items": items,
+        "budget": {
+            "max_seconds": max_seconds,
+            "max_memory_mb": max_memory_mb,
+            "elapsed_ms": load.elapsed_ms,
+            "within_time": load.within_time_budget,
+            "tracemalloc_peak_mb": round(load.tracemalloc_peak_bytes / 1024 / 1024, 3),
+            "max_rss_mb": round(load.max_rss_bytes / 1024 / 1024, 2),
+            "within_memory": load.within_memory_budget,
+            "passed": budget_passed,
+        },
+        "isolation": {
+            "isolated_colony_ids": list(load.isolated_colony_ids),
+            "active_colonies": load.active_colonies,
+            "guild_digest": load.guild_digest,
+        },
+        "rereport_replacement": {
+            "replaced_colony_ids": second.get("replaced_colony_ids", []),
+            "final_active_colonies": resolved.total_active_colonies if resolved else 0,
+            "ok": rereport_replace_ok,
+        },
+        "all_checks_passed": bool(budget_passed and narrative_passed),
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -170,6 +259,12 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--batches", type=int, default=12, help="Number of committed cycles.")
 
     sub.add_parser("fault-replay", help="Run 6-topology parity and concurrency/retraction fault replay.")
+
+    load_p = sub.add_parser("load-check", help="Verify 1000-record 3 s / 64 MiB budget plus isolation and re-report replacement.")
+    load_p.add_argument("--items", type=int, default=1000, help="Number of exhibit candidates.")
+    load_p.add_argument("--seed", type=int, default=2026, help="Deterministic generator seed.")
+    load_p.add_argument("--max-seconds", type=float, default=3.0, help="Wall-clock time budget.")
+    load_p.add_argument("--max-memory-mb", type=float, default=64.0, help="Peak memory budget in MiB.")
 
     serve_p = sub.add_parser("serve", help="Start stdlib ThreadingHTTPServer API.")
     serve_p.add_argument("--host", type=str, default="127.0.0.1", help="Bind host address.")
@@ -191,6 +286,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "fault-replay":
         result = run_fault_replay_command()
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result.get("all_checks_passed") else 1
+    if args.command == "load-check":
+        result = run_load_check_command(
+            items=args.items,
+            seed=args.seed,
+            max_seconds=args.max_seconds,
+            max_memory_mb=args.max_memory_mb,
+        )
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0 if result.get("all_checks_passed") else 1
     if args.command == "serve":

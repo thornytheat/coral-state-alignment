@@ -19,7 +19,7 @@ from reef_tank_biotope.aquarium_wal_store.contracts import (
     RollbackReceipt,
 )
 from reef_tank_biotope.biotope_rank_step.contracts import RankModelState
-from reef_tank_biotope.bleach_drift_gate.contracts import GatedGuildBundle
+from reef_tank_biotope.bleach_drift_gate.contracts import GatedGuildBundle, PointIsolationReport
 
 _SCHEMA: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS tank_fences (tank_id TEXT PRIMARY KEY, active_revision INTEGER NOT NULL, fence_epoch INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);",
@@ -139,6 +139,7 @@ class AquariumWalStore:
         new_state: RankModelState,
         guild_digest: str,
         gated_bundle: GatedGuildBundle | None = None,
+        point_isolation: PointIsolationReport | None = None,
     ) -> tuple[CommitBatchRecord, RevisionSnapshot]:
         """Atomically persist a revision using BEGIN IMMEDIATE optimistic concurrency and idempotency."""
         if not idempotency_key.strip():
@@ -188,6 +189,19 @@ class AquariumWalStore:
                         cur.execute(
                             "INSERT INTO bleach_holds (tank_id, revision_id, guild_id, reason, severity, active, created_at_ms) VALUES (?, ?, ?, ?, 'quarantine', 1, ?);",
                             (tank_id, next_rev, gid, gated_bundle.decisions[gid].reason, now_ms),
+                        )
+                if point_isolation is not None:
+                    for cid in point_isolation.isolated_colony_ids:
+                        decision = point_isolation.decisions.get(cid)
+                        guild_id = decision.guild_id if decision is not None else "__point__"
+                        reason = (
+                            f"colony={cid};{decision.reason}"
+                            if decision is not None
+                            else f"colony={cid};single_point_outlier"
+                        )
+                        cur.execute(
+                            "INSERT INTO bleach_holds (tank_id, revision_id, guild_id, reason, severity, active, created_at_ms) VALUES (?, ?, ?, ?, 'point_quarantine', 1, ?);",
+                            (tank_id, next_rev, guild_id, reason, now_ms),
                         )
                 snap_row = cur.execute("SELECT * FROM aquarium_revisions WHERE tank_id = ? AND revision_id = ?;", (tank_id, next_rev)).fetchone()
                 cur.execute("COMMIT;")

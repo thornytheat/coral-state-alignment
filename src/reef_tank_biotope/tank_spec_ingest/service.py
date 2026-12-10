@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 from reef_tank_biotope.tank_spec_ingest.contracts import (
     ColonyCandidate,
@@ -13,6 +13,27 @@ from reef_tank_biotope.tank_spec_ingest.contracts import (
     IngestedBatchSlice,
     SliceAuditStats,
 )
+
+
+def _coerce_report_version(payload: Mapping[str, Any]) -> int:
+    """Extract a monotonic report version from common upstream key spellings."""
+    for key in ("report_version", "record_version", "report_seq", "seq", "version"):
+        if key not in payload:
+            continue
+        raw = payload[key]
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, int):
+            return max(0, raw)
+        if isinstance(raw, float) and math.isfinite(raw):
+            return max(0, int(raw))
+        text = str(raw).strip()
+        digits = "".join(ch for ch in text if ch.isdigit() or ch == "-")
+        try:
+            return max(0, int(digits)) if digits else 0
+        except ValueError:
+            continue
+    return 0
 
 
 def candidate_from_mapping(payload: Mapping[str, Any]) -> ColonyCandidate:
@@ -34,6 +55,7 @@ def candidate_from_mapping(payload: Mapping[str, Any]) -> ColonyCandidate:
         is_quarantined=bool(payload.get("is_quarantined", False)),
         is_padding=bool(payload.get("is_padding", False)),
         specimen_weight=float(payload.get("specimen_weight", 1.0)),
+        report_version=_coerce_report_version(payload),
     )
 
 
@@ -55,6 +77,7 @@ def candidate_to_mapping(c: ColonyCandidate) -> dict[str, Any]:
         "is_quarantined": c.is_quarantined,
         "is_padding": c.is_padding,
         "specimen_weight": c.specimen_weight,
+        "report_version": c.report_version,
     }
 
 
@@ -86,23 +109,54 @@ class TankSpecIngestor:
                 c.colony_id, c.guild_id, c.gallery_zone, c.acclimation_day,
                 repr(c.par_umol), repr(c.alkalinity_dkh), repr(c.salinity_psu), repr(c.flow_cms),
                 repr(c.thermal_stress), repr(c.allelopathy_score), repr(c.biotope_affinity),
-                repr(c.specimen_weight), [repr(v) for v in c.rank_features],
+                repr(c.specimen_weight), int(c.report_version), [repr(v) for v in c.rank_features],
             ]
             for c in ordered
         ]
         encoded = json.dumps({"tank_id": tank_id, "cutoff_day": cutoff_day, "rows": rows}, separators=(",", ":"), sort_keys=True)
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
-    def _build_sub_slice(self, tank_id: str, cutoff_day: int, chunk: tuple[ColonyCandidate, ...]) -> IngestedBatchSlice:
+    @staticmethod
+    def deduplicate_latest_wins(
+        candidates: Sequence[ColonyCandidate],
+    ) -> tuple[tuple[ColonyCandidate, ...], int]:
+        """Resolve repeated reports of one individual to its newest state.
+
+        Precedence is content/version based (acclimation day, explicit report
+        sequence, canonical fingerprint), never arrival-list position, so
+        shuffled or sharded uploads converge on the same surviving record.
+        Returns the canonically ordered winners and the number of dropped
+        duplicate reports.
+        """
+        winners: dict[str, ColonyCandidate] = {}
+        duplicates = 0
+        for cand in candidates:
+            incumbent = winners.get(cand.colony_id)
+            if incumbent is None:
+                winners[cand.colony_id] = cand
+                continue
+            duplicates += 1
+            if cand.report_version_key() > incumbent.report_version_key():
+                winners[cand.colony_id] = cand
+        ordered = tuple(sorted(winners.values(), key=lambda item: item.canonical_sort_key()))
+        return ordered, duplicates
+
+    @staticmethod
+    def guild_counts_for(candidates: Sequence[ColonyCandidate]) -> dict[str, int]:
+        """Count candidates per guild with deterministic sorted keys."""
         guild_counts: dict[str, int] = {}
-        for item in chunk:
-            guild_counts[item.guild_id] = guild_counts.get(item.guild_id, 0) + 1
+        for cand in candidates:
+            guild_counts[cand.guild_id] = guild_counts.get(cand.guild_id, 0) + 1
+        return dict(sorted(guild_counts.items()))
+
+    def _build_sub_slice(self, tank_id: str, cutoff_day: int, chunk: tuple[ColonyCandidate, ...]) -> IngestedBatchSlice:
+        guild_counts = self.guild_counts_for(chunk)
         audit = SliceAuditStats(len(chunk), len(chunk), 0, 0, 0, 0, 0, 0)
         return IngestedBatchSlice(
             tank_id=tank_id,
             cutoff_day=cutoff_day,
             active_candidates=chunk,
-            guild_counts=dict(sorted(guild_counts.items())),
+            guild_counts=guild_counts,
             audit=audit,
             canonical_digest=self.compute_canonical_digest(tank_id, cutoff_day, chunk),
         )
@@ -128,16 +182,11 @@ class TankSpecIngestor:
                 eligible.append(cand)
 
         eligible.sort(key=lambda item: item.canonical_sort_key())
-        deduped: list[ColonyCandidate] = []
         if request.deduplicate_by_id:
-            seen: set[str] = set()
-            for cand in eligible:
-                if cand.colony_id in seen:
-                    dup_ex += 1
-                    continue
-                seen.add(cand.colony_id)
-                deduped.append(cand)
+            deduped_tuple, dup_ex = self.deduplicate_latest_wins(eligible)
+            deduped = list(deduped_tuple)
         else:
+            dup_ex = 0
             deduped = eligible
 
         guild_counts: dict[str, int] = {}

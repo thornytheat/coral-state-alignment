@@ -20,8 +20,11 @@ pytest -q
 ```bash
 PYTHONPATH=src python3 -m reef_tank_biotope.cli demo
 PYTHONPATH=src python3 -m reef_tank_biotope.cli bench --items 240 --batches 12
+PYTHONPATH=src python3 -m reef_tank_biotope.cli load-check --items 1000 --max-seconds 3 --max-memory-mb 64
 PYTHONPATH=src python3 -m reef_tank_biotope.cli fault-replay
 ```
+
+`load-check` 内置“千条健康群落 + 一个藏在多数一致读数中的单点升温 + 同个体多日复报”的对抗清单，端到端验证单点隔离、晚到复报替代旧状态以及 3 秒 / 64 MiB 预算，全部通过时退出码为 0。
 
 启动本地 HTTP API 服务（默认绑定 `127.0.0.1:8080`）：
 
@@ -38,10 +41,10 @@ PYTHONPATH=src python3 -m reef_tank_biotope.cli serve --host 127.0.0.1 --port 80
 | `tank_spec_ingest` | 珊瑚群落候选切片、按驯化天数因果截断、检疫缸与填充占位零贡献隔离、展区与群落规范排序 |
 | `salinity_par_norm` | 面向 PAR 光照、碱度 dKH、盐度 PSU、水流速度的锚点平移中心矩标准化、零方差/空桶防护与极端热应激稳定置信缩放 |
 | `coral_guild_reduce` | 基于 `fractions.Fraction` 量化有理数的跨群落精确归约器，保证分片合并与迟到群落撤回的代数等价性 |
-| `bleach_drift_gate` | 热白化与化感异常群落衰减/隔离门控、极值对数域权重归一化与过期饲养版本号拒绝 |
+| `bleach_drift_gate` | 热白化与化感异常群落衰减/隔离门控、**群落级单点异常的自适应 MAD 裁定隔离**（稳定缸中单个突发点不再被多数一致读数稀释漏检）、极值对数域权重归一化与过期饲养版本号拒绝 |
 | `biotope_rank_step` | 微批造礁配型排序梯度精确累积、L2 范数裁剪、成熟度学习率衰减与版本围栏校验 |
-| `aquarium_wal_store` | SQLite WAL 持久化账本（`aquarium_revisions`、`biotope_commits`、`bleach_holds`），支持 `BEGIN IMMEDIATE` 乐观并发、幂等去重、迟到撤回与跨模块围栏回滚 |
-| `reef_parity_probe` | 六种拓扑（单条/微批/整批/乱序/分群落分片/含占位隔离）数值一致性校验与 `tracemalloc` O(N) 线性内存基线探测 |
+| `aquarium_wal_store` | SQLite WAL 持久化账本（`aquarium_revisions`、`biotope_commits`、`bleach_holds`），支持 `BEGIN IMMEDIATE` 乐观并发、幂等去重、迟到撤回与跨模块围栏回滚；单点隔离以 `point_quarantine` 入账审计 |
+| `reef_parity_probe` | 六种拓扑（单条/微批/整批/乱序/分群落分片/含占位隔离）数值一致性校验、含复报与单点异常的清单 parity、串行分片 vs 并发换版一致性、`tracemalloc` O(N) 线性内存基线与千条 3 s / 64 MiB 展缸负载预算探测 |
 
 顶层入口包含 `pipeline.py`（端到端有状态编排）、`http_api.py`（标准库 `ThreadingHTTPServer` 路由与处理器）以及 `cli.py`（`demo`/`bench`/`fault-replay`/`serve`）。详细架构与接口契约见 [docs/DESIGN.md](docs/DESIGN.md) 与 [docs/SPEC.md](docs/SPEC.md)。
 
@@ -53,6 +56,7 @@ PYTHONPATH=src python3 -m reef_tank_biotope.cli serve --host 127.0.0.1 --port 80
 - `GET /api/v1/reef/revisions?tank_id=<id>`：查询指定珊瑚缸当前活跃版本、历史检查点与隔离/撤回挂起记录。
 - `POST /api/v1/reef/rollback`：将指定珊瑚缸原子回滚至目标检查点并递增围栏纪元，隔离所有未完成旧累加器。
 - `POST /api/v1/reef/retract`：按幂等键撤回迟到或异常群落分片，并通过精确有理数减法更新活跃摘要。
+- `POST /api/v1/reef/parity`：对上传的展缸清单运行六拓扑一致性校验（含单点隔离与复报最新版解析），返回逐拓扑摘要。
 
 ## 后续迭代方向
 

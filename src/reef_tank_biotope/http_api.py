@@ -16,6 +16,8 @@ from reef_tank_biotope.aquarium_wal_store import (
 from reef_tank_biotope.biotope_rank_step import RevisionFenceError
 from reef_tank_biotope.bleach_drift_gate import StaleRevisionError
 from reef_tank_biotope.pipeline import ReefBiotopePipeline
+from reef_tank_biotope.reef_parity_probe import ReefParityProbe
+from reef_tank_biotope.tank_spec_ingest import candidate_from_mapping
 
 API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and WAL store status"},
@@ -24,6 +26,7 @@ API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/v1/reef/revisions", "summary": "Inspect tank revisions and holds"},
     {"method": "POST", "path": "/api/v1/reef/rollback", "summary": "Roll back tank revision with fresh fence"},
     {"method": "POST", "path": "/api/v1/reef/retract", "summary": "Retract committed shard via exact subtraction"},
+    {"method": "POST", "path": "/api/v1/reef/parity", "summary": "Verify six-topology shard/order parity for a manifest"},
 )
 
 
@@ -107,6 +110,35 @@ class ReefApiRouter:
                     reason=reason,
                 )
                 return int(HTTPStatus.OK), result
+
+            if upper_method == "POST" and path == "/api/v1/reef/parity":
+                tank_id = str(payload.get("tank_id", "parity-manifest"))
+                cutoff_day = int(payload.get("cutoff_day", 60))
+                candidates = payload.get("candidates", [])
+                if not isinstance(candidates, list):
+                    return int(HTTPStatus.BAD_REQUEST), {"error": "candidates must be a list"}
+                parsed_candidates = [candidate_from_mapping(row) for row in candidates]
+                report = ReefParityProbe().verify_parity(tank_id, cutoff_day, parsed_candidates)
+                return int(HTTPStatus.OK), {
+                    "tank_id": report.tank_id,
+                    "passed": report.passed,
+                    "all_digests_exact_match": report.all_digests_exact_match,
+                    "max_weight_drift": report.max_weight_drift,
+                    "baseline_digest": report.baseline_digest,
+                    "scenarios": [
+                        {
+                            "name": s.scenario_name,
+                            "active_colonies": s.active_colonies,
+                            "microbatch_count": s.microbatch_count,
+                            "guild_digest": s.guild_digest,
+                            "digest_match": s.digest_matches_baseline,
+                            "max_weight_diff": s.max_weight_diff_from_baseline,
+                            "quarantined_guilds": list(s.quarantined_guilds),
+                            "isolated_colonies": list(s.isolated_colony_ids),
+                        }
+                        for s in report.scenarios
+                    ],
+                }
 
             return int(HTTPStatus.NOT_FOUND), {"error": f"Unknown route: {upper_method} {path}"}
         except (OptimisticConflictError, IdempotencyConflictError, StaleRevisionError, RevisionFenceError) as exc:

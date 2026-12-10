@@ -1,6 +1,8 @@
-"""Multi-mode numerical parity verifier and tracemalloc O(N) memory scaling probe."""
+"""Multi-mode numerical parity verifier, load budget probe, concurrency parity, and tracemalloc O(N) memory probing."""
 
 from reef_tank_biotope.reef_parity_probe.contracts import (
+    ConcurrencyParityReport,
+    ExhibitLoadReport,
     MemoryProbeReport,
     MemoryScalingPoint,
     ParityScenarioResult,
@@ -12,6 +14,8 @@ from reef_tank_biotope.reef_parity_probe.service import (
 )
 
 __all__ = [
+    "ConcurrencyParityReport",
+    "ExhibitLoadReport",
     "MemoryProbeReport",
     "MemoryScalingPoint",
     "ParityScenarioResult",

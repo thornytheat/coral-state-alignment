@@ -18,6 +18,7 @@ class ParityScenarioResult:
     quarantined_guilds: tuple[str, ...]
     max_weight_diff_from_baseline: float
     digest_matches_baseline: bool
+    isolated_colony_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -54,3 +55,37 @@ class MemoryProbeReport:
     expected_linear_ratio: float
     linearity_overhead_factor: float
     within_linear_bound: bool
+
+
+@dataclass(frozen=True)
+class ExhibitLoadReport:
+    """End-to-end exhibit-tank load budget result (1000 records / 3 s / 64 MiB)."""
+
+    item_count: int
+    elapsed_ms: float
+    tracemalloc_peak_bytes: int
+    max_rss_bytes: int
+    time_budget_s: float
+    memory_budget_bytes: int
+    within_time_budget: bool
+    within_memory_budget: bool
+    passed: bool
+    revision_id: int
+    active_colonies: int
+    isolated_colony_ids: tuple[str, ...]
+    guild_digest: str
+
+
+@dataclass(frozen=True)
+class ConcurrencyParityReport:
+    """Serial-sharded vs concurrent version-switching consistency result."""
+
+    shard_count: int
+    items_per_shard: int
+    serial_digest: str
+    full_batch_digest: str
+    concurrent_digest: str
+    concurrent_revision_count: int
+    all_digests_match: bool
+    concurrent_conflicts_retried: int
+    passed: bool
